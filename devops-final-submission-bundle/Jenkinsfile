@@ -1,0 +1,88 @@
+pipeline {
+  agent any
+
+  environment {
+    TEST_HOST = 'TEST_SERVER_IP'
+    PROD_HOST = 'PROD_SERVER_IP'
+    ANSIBLE_INVENTORY = 'ansible/inventory.ini'
+  }
+
+  options {
+    timestamps()
+    ansiColor('xterm')
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+      }
+    }
+
+    stage('Job 1: Install Puppet Agent (TEST)') {
+      steps {
+        sshagent (credentials: ['ssh-test']) {
+          sh '''
+            set -e
+            ssh -o StrictHostKeyChecking=no ubuntu@${TEST_HOST} '
+              . /etc/os-release &&               wget https://apt.puppet.com/puppet7-release-$ID-$VERSION_CODENAME.deb &&               sudo dpkg -i puppet7-release-$ID-$VERSION_CODENAME.deb &&               sudo apt-get update && sudo apt-get install -y puppet-agent &&               /opt/puppetlabs/bin/puppet --version
+            '
+          '''
+        }
+      }
+    }
+
+    stage('Job 2: Ansible - Install Docker (TEST)') {
+      steps {
+        sh '''
+          ansible-playbook -i ${ANSIBLE_INVENTORY} ansible/install_docker.yml
+        '''
+      }
+    }
+
+    stage('Job 3: Build & Deploy to TEST') {
+      steps {
+        withEnv(["BUILD_NUMBER=${env.BUILD_NUMBER}"]) {
+          sh 'ansible-playbook -i ${ANSIBLE_INVENTORY} ansible/deploy_test.yml'
+        }
+      }
+    }
+
+    stage('Smoke Test (TEST)') {
+      steps {
+        sh '''
+          # Simple HTTP check
+          for i in $(seq 1 10); do
+            curl -sSf http://${TEST_HOST}:8080 && exit 0 || sleep 3
+          done
+          exit 1
+        '''
+      }
+    }
+
+    stage('Deploy to PROD') {
+      when { expression { currentBuild.currentResult == null || currentBuild.currentResult == 'SUCCESS' } }
+      steps {
+        // Ensure Docker on PROD too (reuse the playbook by temporarily treating prod host as test or create separate play)
+        sh '''
+          ansible-playbook -i ${ANSIBLE_INVENTORY} -l prod ansible/install_docker.yml || true
+        '''
+        withEnv(["BUILD_NUMBER=${env.BUILD_NUMBER}"]) {
+          sh 'ansible-playbook -i ${ANSIBLE_INVENTORY} ansible/deploy_prod.yml'
+        }
+      }
+    }
+  }
+
+  post {
+    failure {
+      echo 'Build failed. Cleaning up TEST container...'
+      sh '''
+        ansible -i ${ANSIBLE_INVENTORY} test -m community.docker.docker_container -a "name=appweb state=absent" || true
+      '''
+    }
+    success {
+      echo 'Pipeline succeeded.'
+    }
+  }
+}

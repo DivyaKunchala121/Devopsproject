@@ -1,0 +1,54 @@
+---
+- name: Deploy app container on TEST
+  hosts: test
+  become: yes
+  vars:
+    app_name: appweb
+    app_port: "8080"
+    repo_url: "https://github.com/edureka-devops/projCert.git"
+    workdir: "/opt/appweb"
+    image_tag: "appweb:{{ lookup('env','BUILD_NUMBER') | default('local', true) }}"
+  tasks:
+    - name: Ensure workdir
+      file:
+        path: "{{ workdir }}"
+        state: directory
+
+    - name: Pull/Update repo
+      git:
+        repo: "{{ repo_url }}"
+        dest: "{{ workdir }}"
+        version: master
+
+    - name: Copy our Dockerfile (if using local one from Jenkins workspace, you can skip this)
+      copy:
+        src: "{{ playbook_dir }}/../Dockerfile"
+        dest: "{{ workdir }}/Dockerfile"
+
+    - name: Build image
+      community.docker.docker_image:
+        build:
+          path: "{{ workdir }}"
+        name: "appweb"
+        tag: "{{ lookup('env','BUILD_NUMBER') | default('local', true) }}"
+        push: no
+
+    - name: Stop old container
+      community.docker.docker_container:
+        name: "{{ app_name }}"
+        state: stopped
+      ignore_errors: yes
+
+    - name: Remove old container
+      community.docker.docker_container:
+        name: "{{ app_name }}"
+        state: absent
+      ignore_errors: yes
+
+    - name: Run new container
+      community.docker.docker_container:
+        name: "{{ app_name }}"
+        image: "{{ image_tag }}"
+        published_ports:
+          - "{{ app_port }}:80"
+        restart_policy: always
